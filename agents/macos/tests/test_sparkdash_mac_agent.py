@@ -1857,7 +1857,9 @@ class EfficiencyAndPowerTests(unittest.TestCase):
              patch.object(agent, "_volume_used_mb", side_effect=lambda m: used_map.get(m)), \
              patch.object(agent, "_df_row_dev", side_effect=lambda d, m: dev_map.get(m)), \
              patch.object(agent, "_is_readonly_mount", return_value=False), \
-             patch.object(agent, "_is_timemachine_volume", return_value=False):
+             patch.object(agent, "_is_timemachine_volume", return_value=False), \
+             patch.object(agent.StorageCategoryProbe, "_eligible_scan_volumes",
+                          return_value={"/System/Volumes/Data", "/Volumes/MacData"}):
             probe = agent.StorageCategoryProbe(interval=3600.0, delta_mb=128, min_rescan_s=0.0, idle_pause_s=300.0)
             probe.start()
             try:
@@ -1912,7 +1914,9 @@ class EfficiencyAndPowerTests(unittest.TestCase):
              patch.object(agent, "_volume_used_mb", side_effect=lambda m: used_map.get(m)), \
              patch.object(agent, "_df_row_dev", side_effect=lambda d, m: dev_map.get(m)), \
              patch.object(agent, "_is_readonly_mount", return_value=False), \
-             patch.object(agent, "_is_timemachine_volume", return_value=False):
+             patch.object(agent, "_is_timemachine_volume", return_value=False), \
+             patch.object(agent.StorageCategoryProbe, "_eligible_scan_volumes",
+                          return_value={"/System/Volumes/Data", "/Volumes/Work"}):
             probe = agent.StorageCategoryProbe(
                 interval=3600.0, config=cfg, delta_mb=128, min_rescan_s=0.0, idle_pause_s=300.0,
             )
@@ -1954,7 +1958,9 @@ class EfficiencyAndPowerTests(unittest.TestCase):
         used_map = {"/System/Volumes/Data": 1000}
         with patch.object(agent, "storage_category_scan", side_effect=fake_scan), \
              patch.object(agent, "_volume_used_mb", side_effect=lambda m: used_map.get(m)), \
-             patch.object(agent, "_df_row_dev", return_value=1):
+             patch.object(agent, "_df_row_dev", return_value=1), \
+             patch.object(agent.StorageCategoryProbe, "_eligible_scan_volumes",
+                          return_value={"/System/Volumes/Data"}):
             probe = agent.StorageCategoryProbe(interval=3600.0, delta_mb=128, min_rescan_s=60.0, idle_pause_s=300.0)
             probe.start()
             try:
@@ -2018,6 +2024,63 @@ class EfficiencyAndPowerTests(unittest.TestCase):
         caches.invalidate("default_interface", "powermetrics")
         self.assertNotIn("default_interface", caches._entries)
         self.assertNotIn("powermetrics", caches._entries)
+
+    def test_storage_probe_poll_during_periodic_full_scan_does_not_retrigger_scan(self):
+        probe = agent.StorageCategoryProbe(interval=60.0, delta_mb=128, min_rescan_s=60.0)
+        probe._sample = [{"volume": "/System/Volumes/Data", "dev": 1, "categories": [{"id": "documents", "megabytes": 100}]}]
+        probe._last_scan_at = time.monotonic() - 120.0  # overdue periodic interval
+        probe._scanning = set()  # full scan currently running
+        probe._wake.clear()
+        with patch.object(agent, "_volume_used_mb", return_value=1000), \
+             patch.object(agent, "_df_row_dev", return_value=1):
+            woke = probe.notify_activity([{"label": "/System/Volumes/Data", "device": "disk3s5", "used": 1000}])
+        self.assertFalse(woke, "poll during an active full scan must not wake a second full scan")
+        self.assertFalse(probe._wake.is_set())
+
+    def test_storage_probe_refresh_drops_network_shares_and_clears_baseline_on_discarded_swap(self):
+        probe = agent.StorageCategoryProbe(interval=3600.0, delta_mb=128, min_rescan_s=0.0)
+        probe._sample = [
+            {"volume": "/System/Volumes/Data", "dev": 1, "categories": [{"id": "documents", "megabytes": 100}]},
+            {"volume": "/Volumes/Work", "dev": 10, "categories": [{"id": "documents", "megabytes": 200}]},
+        ]
+        probe._volume_used_mb = {"/System/Volumes/Data": 1000, "/Volumes/Work": 2000}
+        probe._volume_dev = {"/System/Volumes/Data": 1, "/Volumes/Work": 10}
+        probe._last_scan_at = time.monotonic() - 120.0
+
+        # Network share "/Volumes/NetShare" with stripped device "disk7" is filtered out by df -kl.
+        with patch.object(agent.StorageCategoryProbe, "_eligible_scan_volumes",
+                          return_value={"/System/Volumes/Data", "/Volumes/Work"}), \
+             patch.object(agent, "storage_category_scan", return_value=[]) as scan_mock:
+            self.assertTrue(probe._refresh(volumes=["/Volumes/NetShare"]))
+            scan_mock.assert_not_called()
+
+        # When targeted scan discards "/Volumes/Work" (mid-scan swap), both baselines are cleared
+        # so the next poll re-queues it even at the same used MB.
+        with patch.object(agent.StorageCategoryProbe, "_eligible_scan_volumes",
+                          return_value={"/System/Volumes/Data", "/Volumes/Work"}), \
+             patch.object(agent, "storage_category_scan", return_value=[]):
+            self.assertTrue(probe._refresh(volumes=["/Volumes/Work"]))
+        self.assertNotIn("/Volumes/Work", probe._volume_used_mb)
+        self.assertNotIn("/Volumes/Work", probe._volume_dev)
+        with patch.object(agent, "_volume_used_mb", return_value=2000), \
+             patch.object(agent, "_df_row_dev", return_value=11), \
+             patch.object(agent, "_is_readonly_mount", return_value=False), \
+             patch.object(agent, "_is_timemachine_volume", return_value=False):
+            self.assertTrue(probe.notify_activity([{"label": "/Volumes/Work", "device": "disk6s1", "used": 2000}]))
+            self.assertIn("/Volumes/Work", probe._pending_volumes)
+
+    def test_sample_cache_advances_gpu_sample_age_without_mutating_cached_sample(self):
+        cache = agent.SampleCache({}, True, ttl=60.0)
+        cache._sample = {
+            "schema": agent.SCHEMA,
+            "gpu": {"powermetrics": "ok", "sampleAgeSeconds": 3.5},
+            "unavailable": [],
+        }
+        cache._at = 100.0
+        with patch.object(agent.time, "monotonic", return_value=106.0):
+            resp = cache._response()
+        self.assertEqual(resp["gpu"]["sampleAgeSeconds"], 9.5)
+        self.assertEqual(cache._sample["gpu"]["sampleAgeSeconds"], 3.5)
 
     def test_du_command_uses_taskpolicy_background_and_nice_on_macos(self):
         with patch.object(agent.sys, "platform", "darwin"), \

@@ -1717,23 +1717,32 @@ class StorageCategoryProbe:
         return self._interval
 
     def _is_volume_eligible(self, mount: str, device: str | None = None) -> bool:
-        """Apply the same volume eligibility rules as `storage_category_scan`."""
+        """Fast pre-filter in `notify_activity`; `_refresh()` re-verifies against `df -kl`."""
         norm = os.path.normpath(mount)
         if norm in (INTERNAL_VOLUME, "/"):
             return True
         cfg = self._config or {}
         if not cfg.get("external_volumes", True):
             return False
-        fsys = ""
-        if isinstance(device, str) and device:
-            fsys = device if device.startswith("/") else f"/dev/{device}"
-        else:
-            fsys = "/dev/disk"  # fallback when caller has only a mount path
+        if not isinstance(device, str) or not re.fullmatch(r"disk\d+(?:s\d+)*", device):
+            return False
         return _is_local_external_volume(
-            fsys,
+            f"/dev/{device}",
             norm,
             exclude_volumes=cfg.get("exclude_volumes"),  # type: ignore[arg-type]
         )
+
+    def _eligible_scan_volumes(self) -> set[str]:
+        """Authoritative local writable volumes from `df -kl` (matches full scan rules)."""
+        cfg = self._config or {}
+        df_text = run(["df", "-kl"], timeout=3.0)
+        eligible = {primary_volume(df_text=df_text)}
+        if cfg.get("external_volumes", True):
+            eligible.update(external_volumes(
+                df_text=df_text,
+                exclude_volumes=cfg.get("exclude_volumes"),  # type: ignore[arg-type]
+            ))
+        return eligible
 
     def notify_activity(self, disks: list[dict[str, object]] | None = None) -> bool:
         """Record an active `/metrics` poll and wake a targeted rescan if disk usage or device shifted."""
@@ -1777,10 +1786,11 @@ class StorageCategoryProbe:
                                 self._pending_volumes.add(label)
                         elif cur_used is not None and abs(cur_used - prev_used) >= self._delta_mb:
                             self._pending_volumes.add(label)
-                if self._pending_volumes and (now - self._last_scan_at) >= self._min_rescan_s:
-                    should_wake = True
-                elif (now - self._last_scan_at) >= self._effective_interval():
-                    should_wake = True
+                if not full_scan_running:
+                    if self._pending_volumes and (now - self._last_scan_at) >= self._min_rescan_s:
+                        should_wake = True
+                    elif self._scanning is None and (now - self._last_scan_at) >= self._effective_interval():
+                        should_wake = True
         if should_wake:
             self._wake.set()
         return should_wake
@@ -1826,8 +1836,11 @@ class StorageCategoryProbe:
     def _refresh(self, volumes: list[str] | None = None) -> bool:
         started = time.monotonic()
         if volumes:
-            volumes = [v for v in volumes if self._is_volume_eligible(v)]
+            eligible = self._eligible_scan_volumes()
+            volumes = [v for v in volumes if os.path.normpath(v) in eligible]
             if not volumes:
+                with self._lock:
+                    self._scanning = None
                 return True
         try:
             scanned = storage_category_scan(volumes=volumes, config=self._config) if volumes else storage_category_scan(config=self._config)
@@ -1844,13 +1857,19 @@ class StorageCategoryProbe:
                 merged.extend(updated_by_vol.values())
                 self._sample = merged
                 for vol in requested:
-                    used = _volume_used_mb(vol)
                     row = updated_by_vol.get(vol)
+                    if row is None:
+                        # Volume was unmounted or swapped mid-scan; drop baseline so
+                        # the next poll re-queues it if still mounted.
+                        self._volume_used_mb.pop(vol, None)
+                        self._volume_dev.pop(vol, None)
+                        continue
+                    used = _volume_used_mb(vol)
                     if used is not None:
                         self._volume_used_mb[vol] = used
                     else:
                         self._volume_used_mb.pop(vol, None)
-                    if row is not None and row.get("dev") is not None:
+                    if row.get("dev") is not None:
                         self._volume_dev[vol] = row.get("dev")  # type: ignore[assignment]
                     else:
                         self._volume_dev.pop(vol, None)
@@ -2888,7 +2907,12 @@ def collect_snapshot(inventory: dict[str, object], *, allow_powermetrics: bool,
     memory["source"] = "vm_stat"
 
     cached_iface = (
-        caches.get_or_compute("default_interface", DEFAULT_IFACE_TTL_S, default_interface)
+        caches.get_or_compute(
+            "default_interface",
+            DEFAULT_IFACE_TTL_S,
+            default_interface,
+            max_battery_ttl=DEFAULT_IFACE_TTL_S,
+        )
         if caches is not None
         else None
     )
@@ -3097,6 +3121,12 @@ class SampleCache:
         stale = age >= self._effective_ttl()
         response = {**self._sample, "sampleAgeSeconds": age, "sampleStale": stale}
         response = self._overlay_network_counters(response)
+        gpu = response.get("gpu")
+        if isinstance(gpu, dict) and isinstance(gpu.get("sampleAgeSeconds"), (int, float)):
+            response = {
+                **response,
+                "gpu": {**gpu, "sampleAgeSeconds": round(float(gpu["sampleAgeSeconds"]) + age, 2)},
+            }
         if stale:
             response["unavailable"] = [
                 *self._sample.get("unavailable", []),
@@ -3180,9 +3210,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "sparkdash-mac-agent/" + AGENT_VERSION
 
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path == "/metrics":
-            payload = self.cache.get()
+            force = "fresh=1" in query.split("&") if query else False
+            payload = self.cache.get(force=force)
             self._json(payload, status=200 if payload.get("schema") == SCHEMA else 503)
         elif path == "/health":
             self._json({"ok": True, "schema": SCHEMA, "agentVersion": AGENT_VERSION})
