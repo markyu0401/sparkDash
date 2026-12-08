@@ -62,11 +62,12 @@ BATTERY_SAMPLE_TTL_S = 6.0    # stretch poll cache when running on MacBook batte
 BATTERY_CHECK_TTL_S = 30.0    # re-check AC vs battery state at most twice a minute
 NETWORK_PROBE_INTERVAL_S = 1.0   # background interface counters (fallback when native unavailable)
 NETWORK_COUNTER_MAX_AGE_S = 5.0  # probe counters older than this yield to an inline read
-DEFAULT_IFACE_TTL_S = 30.0       # default route / IPv4 changes rarely
+DEFAULT_IFACE_TTL_S = 5.0        # short TTL so Wi-Fi/Ethernet/VPN switches propagate promptly
 REACHABILITY_TTL_S = 30.0        # avoid waking Wi-Fi radio every 2s for 1.1.1.1 / 8.8.8.8
 THERMAL_TTL_S = 20.0             # pmset -g therm reports historical warning events
 RUNTIMES_TTL_S = 10.0            # ps + lsof runtime inventory cache in --serve /metrics
-POWERMETRICS_TTL_S = 6.0         # bound expensive powermetrics cold starts on AC
+POWERMETRICS_TTL_S = 4.0         # bound expensive powermetrics cold starts on AC
+POWERMETRICS_BATTERY_TTL_S = 8.0 # cap battery powermetrics age well below dashboard staleness gate
 DISK_STATS_TTL_S = 4.0           # storage polls every 5s; avoid running df+ioreg every 2s
 GPU_MEM_TTL_S = 4.0              # ioreg IOAccelerator cache
 BATTERY_TTL_MULTIPLIER = 2.5     # stretch slow-probe TTLs further when on battery
@@ -329,6 +330,10 @@ class _NativeMac:
         self._IfMsghdr2 = _IfMsghdr2
         self._Ifaddrs = _Ifaddrs
         self._page_size = int(os.sysconf("SC_PAGE_SIZE")) if hasattr(os, "sysconf") else 16384
+        # Acquire Mach host/task ports once for the singleton's lifetime so
+        # repeated vm_stat()/cpu_ticks() calls never leak send-right references.
+        self._host_port = int(libc.mach_host_self())
+        self._task_port = int(libc.mach_task_self())
 
         # Optional IOKit / CoreFoundation for AC vs Battery power source check.
         self._iokit = None
@@ -399,7 +404,7 @@ class _NativeMac:
         vm = self._VmStat64()
         count = ctypes.c_uint(ctypes.sizeof(vm) // 4)
         kr = self._libc.host_statistics64(
-            self._libc.mach_host_self(), 4, ctypes.byref(vm), ctypes.byref(count),
+            self._host_port, 4, ctypes.byref(vm), ctypes.byref(count),
         )
         if kr != 0:
             return None
@@ -423,7 +428,7 @@ class _NativeMac:
         info = ctypes.POINTER(ctypes.c_int)()
         cnt = ctypes.c_uint(0)
         kr = self._libc.host_processor_info(
-            self._libc.mach_host_self(), 2, ctypes.byref(ncpu), ctypes.byref(info), ctypes.byref(cnt),
+            self._host_port, 2, ctypes.byref(ncpu), ctypes.byref(info), ctypes.byref(cnt),
         )
         if kr != 0 or ncpu.value == 0:
             return None
@@ -440,7 +445,7 @@ class _NativeMac:
             return ticks
         finally:
             self._libc.vm_deallocate(
-                self._libc.mach_task_self(),
+                self._task_port,
                 ctypes.cast(info, ctypes.c_void_p),
                 cnt.value * ctypes.sizeof(ctypes.c_int),
             )
@@ -1683,10 +1688,13 @@ class StorageCategoryProbe:
         self._config = config
         self._lock = threading.Lock()
         self._sample: list[dict[str, object]] | None = None
-        self._last_scan_at = 0.0
+        self._last_scan_at: float | None = None
         self._last_activity_at = 0.0
         self._volume_used_mb: dict[str, int] = {}
+        self._volume_dev: dict[str, int | None] = {}
         self._pending_volumes: set[str] = set()
+        # None = idle; empty set = full scan in progress; non-empty = targeted volumes in progress.
+        self._scanning: set[str] | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -1708,27 +1716,66 @@ class StorageCategoryProbe:
                 pass
         return self._interval
 
+    def _is_volume_eligible(self, mount: str, device: str | None = None) -> bool:
+        """Apply the same volume eligibility rules as `storage_category_scan`."""
+        norm = os.path.normpath(mount)
+        if norm in (INTERNAL_VOLUME, "/"):
+            return True
+        cfg = self._config or {}
+        if not cfg.get("external_volumes", True):
+            return False
+        fsys = ""
+        if isinstance(device, str) and device:
+            fsys = device if device.startswith("/") else f"/dev/{device}"
+        else:
+            fsys = "/dev/disk"  # fallback when caller has only a mount path
+        return _is_local_external_volume(
+            fsys,
+            norm,
+            exclude_volumes=cfg.get("exclude_volumes"),  # type: ignore[arg-type]
+        )
+
     def notify_activity(self, disks: list[dict[str, object]] | None = None) -> bool:
-        """Record an active `/metrics` poll and wake a targeted rescan if disk usage shifted."""
+        """Record an active `/metrics` poll and wake a targeted rescan if disk usage or device shifted."""
         now = time.monotonic()
         should_wake = False
+        # Probe statvfs/dev outside the lock to keep lock hold minimal.
+        observations: list[tuple[str, str | None, int | None, int | None]] = []
+        if disks:
+            for disk in disks:
+                label = disk.get("label")
+                if not isinstance(label, str) or not label:
+                    continue
+                device = disk.get("device") if isinstance(disk.get("device"), str) else None
+                cur_used = _volume_used_mb(label)
+                cur_dev = _df_row_dev(device, label) if device else _path_dev(label)
+                observations.append((label, device, cur_used, cur_dev))
+
         with self._lock:
             self._last_activity_at = now
-            if self._sample is not None and self._last_scan_at > 0:
-                if disks:
-                    for disk in disks:
-                        label = disk.get("label")
-                        used = disk.get("used")
-                        if not isinstance(label, str) or not isinstance(used, (int, float)):
+            if self._sample is not None and self._last_scan_at is not None:
+                scanning = self._scanning
+                full_scan_running = scanning is not None and len(scanning) == 0
+                if not full_scan_running:
+                    for label, device, cur_used, cur_dev in observations:
+                        if scanning is not None and label in scanning:
+                            continue  # already being scanned right now
+                        if not self._is_volume_eligible(label, device):
                             continue
                         prev_used = self._volume_used_mb.get(label)
-                        if prev_used is None:
-                            # Newly mounted volume (e.g. external SSD plugged in).
+                        prev_dev = self._volume_dev.get(label)
+                        # Same-path replacement (different st_dev) must rescan even with similar usage.
+                        if prev_dev is not None and cur_dev is not None and cur_dev != prev_dev:
+                            self._pending_volumes.add(label)
+                        elif prev_used is None:
                             if any(v.get("volume") == label for v in self._sample):
-                                self._volume_used_mb[label] = int(used)
-                            elif (self._config or {}).get("external_volumes", True):
+                                if cur_used is not None:
+                                    self._volume_used_mb[label] = cur_used
+                                if cur_dev is not None:
+                                    self._volume_dev[label] = cur_dev
+                            else:
                                 self._pending_volumes.add(label)
-                        elif abs(int(used) - prev_used) >= self._delta_mb:
+                        elif cur_used is not None and abs(cur_used - prev_used) >= self._delta_mb:
                             self._pending_volumes.add(label)
                 if self._pending_volumes and (now - self._last_scan_at) >= self._min_rescan_s:
                     should_wake = True
@@ -1743,14 +1790,23 @@ class StorageCategoryProbe:
             with self._lock:
                 pending = list(self._pending_volumes)
                 self._pending_volumes.clear()
+                self._scanning = set(pending)
                 self._wake.clear()
-            ok = self._refresh(volumes=pending if pending else None)
+            try:
+                ok = self._refresh(volumes=pending if pending else None)
+            finally:
+                with self._lock:
+                    self._scanning = None
             if self._stop.is_set():
                 break
             with self._lock:
                 has_pending = bool(self._pending_volumes)
+                since_scan = (time.monotonic() - self._last_scan_at) if self._last_scan_at is not None else self._min_rescan_s
             if has_pending:
-                continue
+                wait_s = max(0.0, self._min_rescan_s - since_scan)
+                if wait_s <= 0 or not self._stop.wait(wait_s):
+                    continue
+                break
             delay = self._effective_interval() if ok else self._retry_interval
             woken = self._wake.wait(delay)
             if self._stop.is_set():
@@ -1769,6 +1825,10 @@ class StorageCategoryProbe:
 
     def _refresh(self, volumes: list[str] | None = None) -> bool:
         started = time.monotonic()
+        if volumes:
+            volumes = [v for v in volumes if self._is_volume_eligible(v)]
+            if not volumes:
+                return True
         try:
             scanned = storage_category_scan(volumes=volumes, config=self._config) if volumes else storage_category_scan(config=self._config)
         except Exception:
@@ -1785,21 +1845,30 @@ class StorageCategoryProbe:
                 self._sample = merged
                 for vol in requested:
                     used = _volume_used_mb(vol)
+                    row = updated_by_vol.get(vol)
                     if used is not None:
                         self._volume_used_mb[vol] = used
                     else:
                         self._volume_used_mb.pop(vol, None)
+                    if row is not None and row.get("dev") is not None:
+                        self._volume_dev[vol] = row.get("dev")  # type: ignore[assignment]
+                    else:
+                        self._volume_dev.pop(vol, None)
             else:
                 self._sample = scanned
                 new_used: dict[str, int] = {}
+                new_dev: dict[str, int | None] = {}
                 for row in scanned:
                     vol = row.get("volume")
                     if isinstance(vol, str):
                         used = _volume_used_mb(vol)
                         if used is not None:
                             new_used[vol] = used
+                        new_dev[vol] = row.get("dev")  # type: ignore[assignment]
                 self._volume_used_mb = new_used
+                self._volume_dev = new_dev
             self._last_scan_at = now
+            self._scanning = None
         scope = f"delta {len(volumes)} vol" if volumes else f"{len(scanned)} volumes"
         print(
             f"sparkdash-mac-agent: storage categories refreshed in {now - started:.1f}s "
@@ -2711,13 +2780,13 @@ class _ServeCaches:
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[float, object]] = {}
         self._battery_check = battery_check
-        self._battery_at = 0.0
+        self._battery_at: float | None = None
         self._on_battery = False
 
     def on_battery(self) -> bool:
         now = time.monotonic()
         with self._lock:
-            if self._battery_at > 0 and (now - self._battery_at) < BATTERY_CHECK_TTL_S:
+            if self._battery_at is not None and (now - self._battery_at) < BATTERY_CHECK_TTL_S:
                 return self._on_battery
         try:
             state = bool(self._battery_check())
@@ -2733,20 +2802,36 @@ class _ServeCaches:
             return base_ttl
         return base_ttl * BATTERY_TTL_MULTIPLIER if self.on_battery() else base_ttl
 
-    def get_or_compute(self, key: str, ttl: float | None, producer):
+    def get_or_compute(self, key: str, ttl: float | None, producer, *, max_battery_ttl: float | None = None):
         """Return cached value when within TTL (`ttl=None` means permanent)."""
+        value, _age = self.get_or_compute_with_age(key, ttl, producer, max_battery_ttl=max_battery_ttl)
+        return value
+
+    def get_or_compute_with_age(self, key: str, ttl: float | None, producer, *, max_battery_ttl: float | None = None):
+        """Return `(value, age_seconds)` for cached or freshly computed probe data."""
         now = time.monotonic()
-        limit = None if ttl is None else self.effective_ttl(ttl)
+        if ttl is None:
+            limit = None
+        else:
+            limit = self.effective_ttl(ttl)
+            if max_battery_ttl is not None and self.on_battery():
+                limit = min(limit, max_battery_ttl)
         with self._lock:
             hit = self._entries.get(key)
             if hit is not None:
                 at, value = hit
-                if limit is None or (now - at) < limit:
-                    return value
+                age = max(0.0, now - at)
+                if limit is None or age < limit:
+                    return value, age
         value = producer()
         with self._lock:
             self._entries[key] = (time.monotonic(), value)
-        return value
+        return value, 0.0
+
+    def invalidate(self, *keys: str) -> None:
+        with self._lock:
+            for key in keys:
+                self._entries.pop(key, None)
 
 
 def collect_snapshot(inventory: dict[str, object], *, allow_powermetrics: bool,
@@ -2824,10 +2909,14 @@ def collect_snapshot(inventory: dict[str, object], *, allow_powermetrics: bool,
             text = str(blk.pop("_powermetricsText", "") or "")
             return blk, gaps, text
 
-        cached_gpu, cached_gaps, power_text = caches.get_or_compute(
-            "powermetrics", POWERMETRICS_TTL_S, _sample_gpu,
+        (cached_gpu, cached_gaps, power_text), pm_age = caches.get_or_compute_with_age(
+            "powermetrics",
+            POWERMETRICS_TTL_S,
+            _sample_gpu,
+            max_battery_ttl=POWERMETRICS_BATTERY_TTL_S,
         )
         gpu = dict(cached_gpu)
+        gpu["sampleAgeSeconds"] = round(pm_age, 2)
         gpu_unavailable = list(cached_gaps)
     else:
         gpu, gpu_unavailable = gpu_stats(allow_powermetrics)
@@ -3060,6 +3149,10 @@ class SampleCache:
             self._worker = None
 
     def get(self, force: bool = False) -> dict[str, object]:
+        if force:
+            # Forced rereads (e.g. after interface switch or collector anomaly)
+            # must bypass cached route and powermetrics readings.
+            self._caches.invalidate("default_interface", "powermetrics")
         with self._lock:
             now = time.monotonic()
             ttl = self._effective_ttl()
