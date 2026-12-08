@@ -1776,5 +1776,127 @@ class StorageCategoryTests(unittest.TestCase):
             self.assertIn("Do not grant Full Disk Access to python3", out.getvalue())
             self.assertNotIn("Python.app under", out.getvalue())
 
+class EfficiencyAndPowerTests(unittest.TestCase):
+    def test_cpu_percent_from_ticks_handles_wraparound_and_zero_delta(self):
+        prev = [(0xFFFFFFF0, 10, 100, 0), (50, 50, 100, 0)]
+        cur = [(0x00000006, 20, 168, 0), (50, 50, 100, 0)]
+        # Core 0: du=22, ds=10, di=68, dn=0 => busy=32/100 = 32.0%
+        # Core 1: all deltas 0 => 0.0%
+        sample = agent._cpu_percent_from_ticks(prev, cur)
+        self.assertEqual(sample["source"], "mach")
+        self.assertEqual(sample["perCorePercent"], [32.0, 0.0])
+        self.assertEqual(sample["usagePercent"], 16.0)
+
+    def test_native_probes_spawn_zero_background_threads_in_serve_mode(self):
+        if agent.sys.platform != "darwin":
+            self.skipTest("native macOS Mach/BSD probes require darwin")
+        cpu_probe = agent.CpuProbe()
+        net_probe = agent.NetworkProbe()
+        cpu_probe.start()
+        net_probe.start()
+        try:
+            self.assertIsNone(cpu_probe._thread, "native CpuProbe should not spawn an idle thread")
+            self.assertIsNone(net_probe._thread, "native NetworkProbe should not spawn an idle thread")
+            sample = cpu_probe.sample()
+            self.assertIsNotNone(sample)
+            self.assertEqual(sample["source"], "mach")
+            self.assertIsInstance(sample["perCorePercent"], list)
+            self.assertGreater(len(sample["perCorePercent"]), 0)
+            self.assertIsNotNone(net_probe.counters_for("lo0"))
+        finally:
+            cpu_probe.stop()
+            net_probe.stop()
+
+    def test_serve_caches_reuses_static_and_slow_probes_and_scales_on_battery(self):
+        battery = [False]
+        caches = agent._ServeCaches(battery_check=lambda: battery[0])
+        calls = {"n": 0}
+
+        def produce():
+            calls["n"] += 1
+            return f"v{calls['n']}"
+
+        self.assertEqual(caches.get_or_compute("static", None, produce), "v1")
+        self.assertEqual(caches.get_or_compute("static", None, produce), "v1")
+        self.assertEqual(calls["n"], 1)
+
+        self.assertEqual(caches.effective_ttl(10.0), 10.0)
+        battery[0] = True
+        caches._battery_at = 0.0  # force re-check
+        self.assertEqual(caches.effective_ttl(10.0), 10.0 * agent.BATTERY_TTL_MULTIPLIER)
+
+    def test_sample_cache_stretches_default_ttl_on_battery_without_marking_stale(self):
+        cache = agent.SampleCache({}, False, ttl=agent.SAMPLE_TTL_S)
+        cache._caches = agent._ServeCaches(battery_check=lambda: True)
+        self.assertEqual(cache._effective_ttl(), agent.BATTERY_SAMPLE_TTL_S)
+        cache._sample = {"schema": agent.SCHEMA, "unavailable": []}
+        cache._at = 100.0
+        with patch.object(agent.time, "monotonic", return_value=104.0):
+            resp = cache._response()
+        self.assertFalse(resp["sampleStale"], "4s age must stay fresh under 6s battery TTL")
+
+    def test_storage_probe_delta_trigger_rescans_only_changed_volume(self):
+        calls = []
+        done = threading.Event()
+
+        def fake_scan(volumes=None, config=None):
+            calls.append(volumes)
+            if volumes is None:
+                return [
+                    {"volume": "/System/Volumes/Data", "dev": 1, "categories": [{"id": "documents", "megabytes": 500}]},
+                    {"volume": "/Volumes/MacData", "dev": 2, "categories": [{"id": "documents", "megabytes": 900}]},
+                ]
+            done.set()
+            return [
+                {"volume": "/System/Volumes/Data", "dev": 1, "categories": [{"id": "documents", "megabytes": 800}]},
+            ]
+
+        used_map = {"/System/Volumes/Data": 1000, "/Volumes/MacData": 2000}
+        with patch.object(agent, "storage_category_scan", side_effect=fake_scan), \
+             patch.object(agent, "_volume_used_mb", side_effect=lambda m: used_map.get(m)):
+            probe = agent.StorageCategoryProbe(interval=3600.0, delta_mb=128, min_rescan_s=0.0, idle_pause_s=300.0)
+            probe.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while probe.sample() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(calls), 1)
+                self.assertIsNone(calls[0])
+
+                # Small change (< 128 MB) does not trigger a rescan.
+                self.assertFalse(probe.notify_activity([
+                    {"label": "/System/Volumes/Data", "used": 1050},
+                    {"label": "/Volumes/MacData", "used": 2010},
+                ]))
+
+                # Large download (+300 MB) on internal volume wakes a targeted single-volume scan.
+                used_map["/System/Volumes/Data"] = 1300
+                self.assertTrue(probe.notify_activity([
+                    {"label": "/System/Volumes/Data", "used": 1300},
+                    {"label": "/Volumes/MacData", "used": 2010},
+                ]))
+                self.assertTrue(done.wait(2.0), "delta-triggered rescan did not run")
+                time.sleep(0.05)
+                self.assertEqual(calls[1], ["/System/Volumes/Data"])
+                by_vol = {v["volume"]: v for v in probe.sample()}
+                self.assertEqual(by_vol["/System/Volumes/Data"]["categories"][0]["megabytes"], 800)
+                self.assertEqual(by_vol["/Volumes/MacData"]["categories"][0]["megabytes"], 900)
+            finally:
+                probe.stop()
+
+    def test_du_command_uses_taskpolicy_background_and_nice_on_macos(self):
+        with patch.object(agent.sys, "platform", "darwin"), \
+             patch.object(agent.os.path, "exists", return_value=True):
+            cmd = agent._du_command(["/Applications"])
+        self.assertEqual(cmd, ["/usr/sbin/taskpolicy", "-b", "/usr/bin/nice", "-n", "19", "du", "-xsk", "--", "/Applications"])
+
+    def test_launchd_plists_enable_background_and_low_priority_io(self):
+        for name in ("ai.onyx.sparkdash-mac-agent.plist", "ai.onyx.sparkdash-mac-agent.privileged.plist"):
+            text = (HERE / name).read_text(encoding="utf-8")
+            self.assertIn("<key>ProcessType</key>\n    <string>Background</string>", text, name)
+            self.assertIn("<key>LowPriorityIO</key>\n    <true/>", text, name)
+            self.assertIn("<key>LowPriorityBackgroundIO</key>\n    <true/>", text, name)
+
+
 if __name__ == "__main__":
     unittest.main()
