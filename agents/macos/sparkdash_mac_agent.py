@@ -1744,21 +1744,39 @@ class StorageCategoryProbe:
             ))
         return eligible
 
+    def touch_activity(self) -> None:
+        """Record an active `/metrics` cache hit without doing any filesystem I/O."""
+        now = time.monotonic()
+        should_wake = False
+        with self._lock:
+            self._last_activity_at = now
+            if (
+                self._sample is not None
+                and self._last_scan_at is not None
+                and self._scanning is None
+                and (now - self._last_scan_at) >= self._effective_interval()
+            ):
+                should_wake = True
+        if should_wake:
+            self._wake.set()
+
     def notify_activity(self, disks: list[dict[str, object]] | None = None) -> bool:
         """Record an active `/metrics` poll and wake a targeted rescan if disk usage or device shifted."""
         now = time.monotonic()
         should_wake = False
-        # Probe statvfs/dev outside the lock to keep lock hold minimal.
-        observations: list[tuple[str, str | None, int | None, int | None]] = []
+        # Pre-filter ineligible mounts before touching statvfs/dev, and run probes outside the lock.
+        observations: list[tuple[str, int | None, int | None]] = []
         if disks:
             for disk in disks:
                 label = disk.get("label")
                 if not isinstance(label, str) or not label:
                     continue
                 device = disk.get("device") if isinstance(disk.get("device"), str) else None
+                if not self._is_volume_eligible(label, device):
+                    continue
                 cur_used = _volume_used_mb(label)
                 cur_dev = _df_row_dev(device, label) if device else _path_dev(label)
-                observations.append((label, device, cur_used, cur_dev))
+                observations.append((label, cur_used, cur_dev))
 
         with self._lock:
             self._last_activity_at = now
@@ -1766,11 +1784,9 @@ class StorageCategoryProbe:
                 scanning = self._scanning
                 full_scan_running = scanning is not None and len(scanning) == 0
                 if not full_scan_running:
-                    for label, device, cur_used, cur_dev in observations:
+                    for label, cur_used, cur_dev in observations:
                         if scanning is not None and label in scanning:
                             continue  # already being scanned right now
-                        if not self._is_volume_eligible(label, device):
-                            continue
                         prev_used = self._volume_used_mb.get(label)
                         prev_dev = self._volume_dev.get(label)
                         # Same-path replacement (different st_dev) must rescan even with similar usage.
@@ -1835,6 +1851,7 @@ class StorageCategoryProbe:
 
     def _refresh(self, volumes: list[str] | None = None) -> bool:
         started = time.monotonic()
+        dev_before: dict[str, int | None] = {}
         if volumes:
             eligible = self._eligible_scan_volumes()
             volumes = [v for v in volumes if os.path.normpath(v) in eligible]
@@ -1842,6 +1859,7 @@ class StorageCategoryProbe:
                 with self._lock:
                     self._scanning = None
                 return True
+            dev_before = {v: _path_dev(v) for v in volumes}
         try:
             scanned = storage_category_scan(volumes=volumes, config=self._config) if volumes else storage_category_scan(config=self._config)
         except Exception:
@@ -1859,10 +1877,20 @@ class StorageCategoryProbe:
                 for vol in requested:
                     row = updated_by_vol.get(vol)
                     if row is None:
-                        # Volume was unmounted or swapped mid-scan; drop baseline so
-                        # the next poll re-queues it if still mounted.
-                        self._volume_used_mb.pop(vol, None)
-                        self._volume_dev.pop(vol, None)
+                        cur_dev = _path_dev(vol)
+                        before = dev_before.get(vol)
+                        if before is not None and cur_dev == before:
+                            # Stable empty volume (0 categories, unchanged device): keep baseline
+                            # so polling does not rescan it every debounce interval.
+                            used = _volume_used_mb(vol)
+                            if used is not None:
+                                self._volume_used_mb[vol] = used
+                            self._volume_dev[vol] = cur_dev
+                        else:
+                            # Volume was unmounted or swapped mid-scan; drop baseline so
+                            # the next poll re-queues it if still mounted.
+                            self._volume_used_mb.pop(vol, None)
+                            self._volume_dev.pop(vol, None)
                         continue
                     used = _volume_used_mb(vol)
                     if used is not None:
@@ -3188,16 +3216,21 @@ class SampleCache:
             ttl = self._effective_ttl()
             fresh = self._sample is not None and now - self._at < ttl
             if not force and fresh:
-                if self._storage_probe is not None:
-                    notify = getattr(self._storage_probe, "notify_activity", None)
-                    if notify is not None:
-                        notify(self._sample.get("disks"))  # type: ignore[arg-type]
+                response = self._response()
+            elif self._worker is not None:
                 return self._response()
-            if self._worker is not None:
-                return self._response()
-            worker = threading.Thread(target=self._collect, name="metrics-collect", daemon=True)
-            self._worker = worker
-            worker.start()
+            else:
+                response = None
+                worker = threading.Thread(target=self._collect, name="metrics-collect", daemon=True)
+                self._worker = worker
+                worker.start()
+
+        if response is not None:
+            if self._storage_probe is not None:
+                touch = getattr(self._storage_probe, "touch_activity", None)
+                if touch is not None:
+                    touch()
+            return response
 
         worker.join(COLLECT_DEADLINE_S)
         with self._lock:

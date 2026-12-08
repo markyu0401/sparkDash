@@ -2054,10 +2054,12 @@ class EfficiencyAndPowerTests(unittest.TestCase):
             self.assertTrue(probe._refresh(volumes=["/Volumes/NetShare"]))
             scan_mock.assert_not_called()
 
-        # When targeted scan discards "/Volumes/Work" (mid-scan swap), both baselines are cleared
-        # so the next poll re-queues it even at the same used MB.
+        # When targeted scan discards "/Volumes/Work" (mid-scan swap: dev 10 -> 11), both baselines
+        # are cleared so the next poll re-queues it even at the same used MB.
+        dev_seq = iter([10, 11])
         with patch.object(agent.StorageCategoryProbe, "_eligible_scan_volumes",
                           return_value={"/System/Volumes/Data", "/Volumes/Work"}), \
+             patch.object(agent, "_path_dev", side_effect=lambda _m: next(dev_seq)), \
              patch.object(agent, "storage_category_scan", return_value=[]):
             self.assertTrue(probe._refresh(volumes=["/Volumes/Work"]))
         self.assertNotIn("/Volumes/Work", probe._volume_used_mb)
@@ -2068,6 +2070,60 @@ class EfficiencyAndPowerTests(unittest.TestCase):
              patch.object(agent, "_is_timemachine_volume", return_value=False):
             self.assertTrue(probe.notify_activity([{"label": "/Volumes/Work", "device": "disk6s1", "used": 2000}]))
             self.assertIn("/Volumes/Work", probe._pending_volumes)
+
+    def test_storage_probe_stable_empty_volume_keeps_baseline_without_rescan_loop(self):
+        probe = agent.StorageCategoryProbe(interval=3600.0, delta_mb=128, min_rescan_s=0.0)
+        probe._sample = [
+            {"volume": "/System/Volumes/Data", "dev": 1, "categories": [{"id": "documents", "megabytes": 100}]},
+        ]
+        probe._volume_used_mb = {"/System/Volumes/Data": 1000}
+        probe._volume_dev = {"/System/Volumes/Data": 1}
+        probe._last_scan_at = time.monotonic() - 120.0
+
+        # Stable empty external volume (dev stays 30, 0 categories returned): baseline must be kept.
+        with patch.object(agent.StorageCategoryProbe, "_eligible_scan_volumes",
+                          return_value={"/System/Volumes/Data", "/Volumes/Empty"}), \
+             patch.object(agent, "_path_dev", return_value=30), \
+             patch.object(agent, "_volume_used_mb", return_value=50), \
+             patch.object(agent, "storage_category_scan", return_value=[]):
+            self.assertTrue(probe._refresh(volumes=["/Volumes/Empty"]))
+        self.assertEqual(probe._volume_used_mb.get("/Volumes/Empty"), 50)
+        self.assertEqual(probe._volume_dev.get("/Volumes/Empty"), 30)
+
+        # Subsequent polls at the same device & usage must NOT re-queue "/Volumes/Empty".
+        probe._last_scan_at = time.monotonic() - 120.0
+        with patch.object(agent, "_volume_used_mb", return_value=50), \
+             patch.object(agent, "_df_row_dev", return_value=30), \
+             patch.object(agent, "_is_readonly_mount", return_value=False), \
+             patch.object(agent, "_is_timemachine_volume", return_value=False):
+            self.assertFalse(probe.notify_activity([{"label": "/Volumes/Empty", "device": "disk8s1", "used": 50}]))
+            self.assertNotIn("/Volumes/Empty", probe._pending_volumes)
+
+    def test_sample_cache_hit_touches_activity_outside_lock_without_statvfs(self):
+        probe = agent.StorageCategoryProbe(interval=3600.0)
+        cache = agent.SampleCache({}, False, storage_probe=probe, ttl=60.0)
+        cache._sample = {
+            "schema": agent.SCHEMA,
+            "disks": [{"label": "/Volumes/StalledNFS", "device": "//nas/share", "used": 100}],
+            "unavailable": [],
+        }
+        cache._at = time.monotonic()
+        lock_held_during_touch = []
+        orig_touch = probe.touch_activity
+
+        def spy_touch():
+            # If SampleCache._lock were held, non-blocking acquire would fail.
+            acquired = cache._lock.acquire(blocking=False)
+            lock_held_during_touch.append(not acquired)
+            if acquired:
+                cache._lock.release()
+            return orig_touch()
+
+        with patch.object(probe, "touch_activity", side_effect=spy_touch), \
+             patch.object(agent, "_volume_used_mb", side_effect=AssertionError("cache hit must not call statvfs")):
+            resp = cache.get()
+        self.assertEqual(resp["schema"], agent.SCHEMA)
+        self.assertEqual(lock_held_during_touch, [False])
 
     def test_sample_cache_advances_gpu_sample_age_without_mutating_cached_sample(self):
         cache = agent.SampleCache({}, True, ttl=60.0)
