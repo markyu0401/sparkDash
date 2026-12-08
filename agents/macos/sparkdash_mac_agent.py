@@ -1867,9 +1867,19 @@ class StorageCategoryProbe:
             print("sparkdash-mac-agent: storage-category scan failed", file=sys.stderr, flush=True)
             return False
         now = time.monotonic()
+        # Probe post-scan statvfs/dev OUTSIDE self._lock so stalled filesystem
+        # I/O can never block touch_activity() or sample() on /metrics cache hits.
+        updated_by_vol = {v["volume"]: v for v in scanned if isinstance(v, dict) and v.get("volume")}
+        post_used: dict[str, int | None] = {}
+        post_dev: dict[str, int | None] = {}
+        probe_vols = set(volumes) if volumes else set(updated_by_vol)
+        for vol in probe_vols:
+            post_used[vol] = _volume_used_mb(vol)
+            if volumes and vol not in updated_by_vol:
+                post_dev[vol] = _path_dev(vol)
+
         with self._lock:
             if volumes and self._sample is not None:
-                updated_by_vol = {v["volume"]: v for v in scanned if isinstance(v, dict) and v.get("volume")}
                 requested = set(volumes)
                 merged = [v for v in self._sample if v.get("volume") not in requested]
                 merged.extend(updated_by_vol.values())
@@ -1877,12 +1887,12 @@ class StorageCategoryProbe:
                 for vol in requested:
                     row = updated_by_vol.get(vol)
                     if row is None:
-                        cur_dev = _path_dev(vol)
+                        cur_dev = post_dev.get(vol)
                         before = dev_before.get(vol)
                         if before is not None and cur_dev == before:
                             # Stable empty volume (0 categories, unchanged device): keep baseline
                             # so polling does not rescan it every debounce interval.
-                            used = _volume_used_mb(vol)
+                            used = post_used.get(vol)
                             if used is not None:
                                 self._volume_used_mb[vol] = used
                             self._volume_dev[vol] = cur_dev
@@ -1892,7 +1902,7 @@ class StorageCategoryProbe:
                             self._volume_used_mb.pop(vol, None)
                             self._volume_dev.pop(vol, None)
                         continue
-                    used = _volume_used_mb(vol)
+                    used = post_used.get(vol)
                     if used is not None:
                         self._volume_used_mb[vol] = used
                     else:
@@ -1908,7 +1918,7 @@ class StorageCategoryProbe:
                 for row in scanned:
                     vol = row.get("volume")
                     if isinstance(vol, str):
-                        used = _volume_used_mb(vol)
+                        used = post_used.get(vol)
                         if used is not None:
                             new_used[vol] = used
                         new_dev[vol] = row.get("dev")  # type: ignore[assignment]

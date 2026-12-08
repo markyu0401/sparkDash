@@ -2125,6 +2125,36 @@ class EfficiencyAndPowerTests(unittest.TestCase):
         self.assertEqual(resp["schema"], agent.SCHEMA)
         self.assertEqual(lock_held_during_touch, [False])
 
+    def test_sample_cache_hit_returns_immediately_while_refresh_statvfs_is_stalled(self):
+        probe = agent.StorageCategoryProbe(interval=3600.0)
+        cache = agent.SampleCache({}, False, storage_probe=probe, ttl=60.0)
+        cache._sample = {"schema": agent.SCHEMA, "disks": [], "unavailable": []}
+        cache._at = time.monotonic()
+
+        in_statvfs = threading.Event()
+        release_statvfs = threading.Event()
+
+        def stalled_used_mb(_mount):
+            in_statvfs.set()
+            release_statvfs.wait(2.0)
+            return 1000
+
+        with patch.object(agent, "storage_category_scan",
+                          return_value=[{"volume": "/System/Volumes/Data", "dev": 1, "categories": [{"id": "documents", "megabytes": 100}]}]), \
+             patch.object(agent, "_volume_used_mb", side_effect=stalled_used_mb):
+            refresh_thread = threading.Thread(target=probe._refresh, daemon=True)
+            refresh_thread.start()
+            try:
+                self.assertTrue(in_statvfs.wait(2.0), "refresh did not reach statvfs")
+                started = time.monotonic()
+                resp = cache.get()
+                elapsed = time.monotonic() - started
+                self.assertEqual(resp["schema"], agent.SCHEMA)
+                self.assertLess(elapsed, 0.25, "cache hit blocked on stalled refresh statvfs")
+            finally:
+                release_statvfs.set()
+                refresh_thread.join(2.0)
+
     def test_sample_cache_advances_gpu_sample_age_without_mutating_cached_sample(self):
         cache = agent.SampleCache({}, True, ttl=60.0)
         cache._sample = {
