@@ -1874,9 +1874,14 @@ class StorageCategoryProbe:
         post_dev: dict[str, int | None] = {}
         probe_vols = set(volumes) if volumes else set(updated_by_vol)
         for vol in probe_vols:
-            post_used[vol] = _volume_used_mb(vol)
             if volumes and vol not in updated_by_vol:
-                post_dev[vol] = _path_dev(vol)
+                cur_dev = _path_dev(vol)
+                post_dev[vol] = cur_dev
+                # Skip statvfs when a mount disappeared or swapped mid-scan.
+                if dev_before.get(vol) is not None and cur_dev == dev_before.get(vol):
+                    post_used[vol] = _volume_used_mb(vol)
+            else:
+                post_used[vol] = _volume_used_mb(vol)
 
         with self._lock:
             if volumes and self._sample is not None:

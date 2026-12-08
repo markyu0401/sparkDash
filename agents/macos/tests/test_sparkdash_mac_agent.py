@@ -1665,6 +1665,9 @@ class StorageCategoryTests(unittest.TestCase):
         with patch.object(agent, "storage_category_scan", side_effect=flaky_scan):
             probe.start()
             self.assertTrue(done.wait(2.0), "probe did not retry within retry_interval")
+            deadline = time.monotonic() + 2.0
+            while probe.sample() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
             probe.stop()
         self.assertFalse(overlap)
         self.assertGreaterEqual(len(calls), 2)
